@@ -45,6 +45,7 @@ static constexpr uint32_t RECONNECT_INITIAL_DELAY_MS = 1000;
 static constexpr uint32_t RECONNECT_RETRY_DELAY_MS = 3000;
 static constexpr uint8_t RECONNECT_MAX_ATTEMPTS = 5;
 static constexpr uint32_t DIAGNOSTICS_LOG_INTERVAL_MS = 10000;
+static constexpr uint32_t BT_DISCONNECT_WARNING_MS = 8000;
 // HCI/AVRCP commands issued in the same loop as "A2DP audio started" race
 // Bluedroid's HCI filter (filter_incoming_event) and reboot. Wait until SBC
 // is past the sniff→active transition.
@@ -205,14 +206,6 @@ void A2DP::setup() {
 }
 
 void A2DP::loop() {
-  if (this->pending_deinit_ && this->deinit_deadline_ != 0 && millis() >= this->deinit_deadline_) {
-    // Tearing the stack down while the ACL link is still up is what asserts in
-    // bta_dm_disable_search_and_disc(). Leave it running; enabled_ is already false.
-    ESP_LOGW(TAG, "BT disconnect timed out during disable(); leaving stack up to avoid Bluedroid assert");
-    this->pending_deinit_ = false;
-    this->deinit_deadline_ = 0;
-  }
-
   if (this->audio_suspend_requested_.exchange(false, std::memory_order_relaxed) && this->enabled_ &&
       this->connected_ && this->audio_streaming_) {
     esp_err_t ret = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
@@ -293,7 +286,6 @@ void A2DP::loop() {
 #endif
           this->connection_callback_.call(false);
           this->audio_state_callback_.call(false);
-          this->finish_disable_();
           break;
         }
         if (this->connected_) {
@@ -466,6 +458,16 @@ void A2DP::loop() {
         break;
     }
   }
+
+  if (this->pending_deinit_) {
+    const unsigned acl_links = this->active_acl_links_.load(std::memory_order_relaxed);
+    if (!this->connected_ && acl_links == 0) {
+      this->finish_disable_();
+    } else if (this->deinit_deadline_ != 0 && static_cast<int32_t>(millis() - this->deinit_deadline_) >= 0) {
+      ESP_LOGW(TAG, "BT disconnect still pending (%u ACL links); waiting to shut down Bluedroid", acl_links);
+      this->deinit_deadline_ = 0;
+    }
+  }
 }
 
 void A2DP::dump_config() {
@@ -499,22 +501,30 @@ void A2DP::enable() {
     ESP_LOGD(TAG, "enable() called but already enabled");
     return;
   }
-  if (!this->init_bt_()) {
+  if (this->pending_deinit_) {
+    this->pending_deinit_ = false;
+    this->deinit_deadline_ = 0;
+    ESP_LOGI(TAG, "A2DP enable: cancelling pending BT teardown");
+  } else if (!this->init_bt_()) {
     ESP_LOGE(TAG, "BT init failed");
     return;
   }
   this->enabled_ = true;
-  ESP_LOGI(TAG, "A2DP hub enabled — waiting for connection");
-  if (this->auto_reconnect_ && this->has_last_peer_) {
+  ESP_LOGI(TAG, "A2DP hub enabled");
+  if (!this->connected_ && this->auto_reconnect_ && this->has_last_peer_) {
     this->reconnect_attempts_ = 0;
     this->reconnect_at_ = millis() + RECONNECT_INITIAL_DELAY_MS;
   }
-  this->start_discovery_();
+  if (!this->connected_ || this->keep_discoverable_after_connect_) {
+    this->start_discovery_();
+  } else {
+    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+  }
 #ifdef USE_SOFTWARE_COEXISTENCE
-  if (this->software_coexistence_ && this->prefer_bt_while_discoverable_)
+  if (this->software_coexistence_ && this->prefer_bt_while_discoverable_ && this->discoverable_)
     this->set_coex_preference_(true);
 #endif
-  this->apply_wifi_pause_(false);
+  this->apply_wifi_pause_(this->connected_);
 }
 
 void A2DP::disable() {
@@ -522,15 +532,14 @@ void A2DP::disable() {
     ESP_LOGD(TAG, "disable() called but already disabled");
     return;
   }
-  if (this->pending_deinit_) {
-    ESP_LOGD(TAG, "disable() already waiting for BT teardown");
-    return;
-  }
   this->enabled_ = false;
   this->reconnect_at_ = 0;
   this->reconnect_attempts_ = 0;
   this->resume_playback_on_reconnect_ = false;
-  this->stop_discovery_();
+  this->discoverable_ = false;
+  const esp_err_t scan_result = esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+  if (scan_result != ESP_OK)
+    ESP_LOGW(TAG, "Setting BT non-connectable failed: %s", esp_err_to_name(scan_result));
 #ifdef USE_SOFTWARE_COEXISTENCE
   this->coex_apply_at_ = 0;
   if (this->software_coexistence_)
@@ -541,19 +550,16 @@ void A2DP::disable() {
 #endif
   this->apply_wifi_pause_(false);
 
-  // Never call esp_bluedroid_disable() while an ACL link or inquiry is still
-  // live — Bluedroid asserts in bta_dm_disable_search_and_disc(). Disconnect
-  // first and finish teardown from the DISCONNECTED event (with a timeout).
+  // The A2DP disconnect event can precede ACL disconnect by several seconds.
+  // Keep the loop running until both layers are down before disabling Bluedroid.
+  this->pending_deinit_ = true;
+  this->deinit_deadline_ = millis() + BT_DISCONNECT_WARNING_MS;
   if (this->connected_) {
-    this->pending_deinit_ = true;
-    this->deinit_deadline_ = millis() + 2000;
     ESP_LOGI(TAG, "A2DP disable: disconnecting before stack teardown");
     esp_err_t ret = esp_a2d_sink_disconnect(this->last_peer_bda_);
     if (ret != ESP_OK)
       ESP_LOGW(TAG, "esp_a2d_sink_disconnect failed: %s", esp_err_to_name(ret));
-    return;
   }
-  this->finish_disable_();
 }
 
 void A2DP::finish_disable_() {
@@ -985,10 +991,15 @@ void A2DP::handle_gap_event_(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t 
     xQueueSend(this->event_queue_, &ev, 0);
   } else if (event == ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT &&
              param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
+    this->active_acl_links_.fetch_add(1, std::memory_order_relaxed);
     A2DPEventRecord ev{};
     ev.type = A2DPEvent::EXTRA_ACL;
     memcpy(ev.remote_bda, param->acl_conn_cmpl_stat.bda, sizeof(ev.remote_bda));
     xQueueSend(this->event_queue_, &ev, 0);
+  } else if (event == ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT) {
+    // Both ACL events run in the GAP callback task. Only this task updates the count.
+    if (this->active_acl_links_.load(std::memory_order_relaxed) != 0)
+      this->active_acl_links_.fetch_sub(1, std::memory_order_relaxed);
   } else if (event == ESP_BT_GAP_PIN_REQ_EVT) {
     if (this->pairing_pin_len_ > 0) {
       char bda[18];

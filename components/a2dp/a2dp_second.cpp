@@ -19,6 +19,7 @@
 // that sends no audio for a while is treated as paused, so the other peer can
 // take over without waiting for the phone's own AVDT suspend.
 
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -76,9 +77,18 @@ static constexpr uint8_t EVT_INCOMING = 28;
 
 static constexpr uint8_t RC_NONE = 0xFF;
 
+// Bluedroid added the leading SEP ID to its init callout in ESP-IDF 6.1.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+#define A2DP_INIT_HAS_SEID
+#endif
+
 struct Cos {
+#ifdef A2DP_INIT_HAS_SEID
   bool (*init)(uint8_t seid, uint8_t *codec_type, uint8_t *codec_info, uint8_t *num_protect, uint8_t *protect,
                uint8_t tsep);
+#else
+  bool (*init)(uint8_t *codec_type, uint8_t *codec_info, uint8_t *num_protect, uint8_t *protect, uint8_t tsep);
+#endif
   void (*disc_res)(uint8_t hndl, uint8_t num_seps, uint8_t num_snk, uint8_t num_src, uint8_t *addr, uint16_t uuid);
   void (*cfg_res)(uint8_t hndl, uint8_t num_seps, uint8_t num_snk, uint8_t num_src, uint8_t *addr, uint16_t uuid);
   uint8_t (*getcfg)(uint8_t hndl, uint8_t codec, uint8_t *codec_info, uint8_t *sep_idx, uint8_t seid,
@@ -130,15 +140,23 @@ static void log_addr_(const char *what, const uint8_t *addr) {
   ESP_LOGI(TAG, "%s %02x:%02x:%02x:%02x:%02x:%02x", what, addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
 }
 
+#ifdef A2DP_INIT_HAS_SEID
 static bool cos_init_(uint8_t seid, uint8_t *codec_type, uint8_t *codec_info, uint8_t *num_protect, uint8_t *protect,
                       uint8_t tsep) {
-  // Each register starts at seid 0. Keep one SBC endpoint per stream so the
-  // first registration does not consume both slots.
   if (seid == 0)
     seps_taken_ = 0;
+#else
+static bool cos_init_(uint8_t *codec_type, uint8_t *codec_info, uint8_t *num_protect, uint8_t *protect, uint8_t tsep) {
+  // Without a SEP ID, the registration wrappers reset the counter.
+#endif
+  // Keep one SBC endpoint per stream so the first registration leaves one for the second.
   if (seps_taken_ >= 1)
     return false;
+#ifdef A2DP_INIT_HAS_SEID
   const bool ok = bta_av_a2d_cos.init(seid, codec_type, codec_info, num_protect, protect, tsep);
+#else
+  const bool ok = bta_av_a2d_cos.init(codec_type, codec_info, num_protect, protect, tsep);
+#endif
   if (ok)
     seps_taken_++;
   return ok;
@@ -501,6 +519,9 @@ static void register_second_() {
     return;
   second_registered_ = true;
   ESP_LOGI(TAG, "registering second A2DP stream");
+#ifndef A2DP_INIT_HAS_SEID
+  seps_taken_ = 0;
+#endif
   __real_BTA_AvRegister(saved_chnl_, "A2DP2", APP_ID_SECOND, second_media_, &our_cos_, saved_rc_, saved_tsep_);
 }
 
@@ -766,6 +787,9 @@ extern "C" void __wrap_BTA_AvRegister(uint8_t chnl, const char *name, uint8_t ap
   // The first stream's audio goes through first_media_ so we can hold it back
   // while the second peer owns the sink.
   stock_data_cb_ = data_cb;
+#ifndef A2DP_INIT_HAS_SEID
+  seps_taken_ = 0;
+#endif
   __real_BTA_AvRegister(chnl, name, app_id, first_media_, use, rc_cos, tsep);
 }
 

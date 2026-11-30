@@ -242,7 +242,7 @@ class A2DP : public Component {
   // --- BT stack lifecycle ---
   bool init_bt_();
   void deinit_bt_();
-  /// @brief Finish disable() after the ACL link is down (or the wait timed out).
+  /// @brief Finish disable() after the A2DP profile and the Classic ACL links are down.
   void finish_disable_();
   void start_discovery_();
   void stop_discovery_();
@@ -291,6 +291,7 @@ class A2DP : public Component {
   /// @brief disable() is waiting for the ACL link to drop before deinit_bt_().
   bool pending_deinit_{false};
   uint32_t deinit_deadline_{0};
+  std::atomic<unsigned> active_acl_links_{0};
 
 #ifdef USE_SOFTWARE_COEXISTENCE
   bool software_coexistence_{false};
